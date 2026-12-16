@@ -1,0 +1,99 @@
+# Runs the ORB bot every US trading day on GitHub's servers (free on a PUBLIC repo).
+# GitHub stops any single job after 6 hours, so the day is split into two parts:
+#   part1: ~08:40 New York -> runs up to ~5h45m, then hands over
+#   part2: only if part1 ran out of time - carries on until the 15:55 auto-close
+name: ORB bot
+
+on:
+  schedule:
+    # GitHub cron is in UTC. Two entries cover UK/US clock changes; the "gate" step
+    # below only lets the one that lands at the right New York time through.
+    - cron: "40 12 * * 1-5"   # 08:40 New York in summer (EDT)
+    - cron: "40 13 * * 1-5"   # 08:40 New York in winter (EST)
+  workflow_dispatch: {}        # "Run workflow" button for manual starts
+
+permissions:
+  contents: write              # lets the bot save orb_log_alpaca.csv back to the repo
+
+concurrency:
+  group: orb-bot
+  cancel-in-progress: false
+
+env:
+  SYMBOL: QQQ                  # change to SPY etc. if you like
+  EXTRA_ARGS: ""               # e.g. "--allow-short" (paper only)
+
+jobs:
+  part1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      handover: ${{ steps.bot.outputs.handover }}
+    steps:
+      - name: Is it the right time? (New York morning, weekday)
+        id: gate
+        run: |
+          H=$(TZ=America/New_York date +%H%M)
+          echo "New York time now: $H"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || { [ "$H" -ge 0800 ] && [ "$H" -le 1000 ]; }; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"; echo "Not market morning in New York - skipping."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.run == 'true'
+        with: { python-version: "3.12" }
+      - name: Install
+        if: steps.gate.outputs.run == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Run bot (part 1)
+        id: bot
+        if: steps.gate.outputs.run == 'true'
+        env:
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python orb_bot_alpaca.py --symbol "$SYMBOL" --max-runtime 345 $EXTRA_ARGS
+          if [ -f HANDOVER ]; then echo "handover=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Save log to repo
+        if: always() && steps.gate.outputs.run == 'true'
+        run: |
+          git config user.name "orb-bot"; git config user.email "orb-bot@users.noreply.github.com"
+          git add orb_log_alpaca.csv 2>/dev/null || exit 0
+          git diff --cached --quiet && exit 0
+          git commit -m "ORB log $(date +%F) part1"
+          git pull --rebase && git push
+
+  part2:
+    needs: part1
+    if: needs.part1.outputs.handover == 'true'   # only if part1 ran out of time
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ github.ref_name }}" }    # latest, including part1's log
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt
+
+      - name: Run bot (part 2, continues the day)
+        env:
+          ALPACA_KEY: ${{ secrets.ALPACA_KEY }}
+          ALPACA_SECRET: ${{ secrets.ALPACA_SECRET }}
+          PYTHONUNBUFFERED: "1"
+        run: python orb_bot_alpaca.py --symbol "$SYMBOL" --continuation --max-runtime 345 $EXTRA_ARGS
+
+      - name: Save log to repo
+        if: always()
+        run: |
+          git config user.name "orb-bot"; git config user.email "orb-bot@users.noreply.github.com"
+          git add orb_log_alpaca.csv 2>/dev/null || exit 0
+          git diff --cached --quiet && exit 0
+          git commit -m "ORB log $(date +%F) part2"
+          git pull --rebase && git push
