@@ -185,12 +185,35 @@ def position_qty():
             return 0.0
         raise
 
+def open_orders():
+    return trade.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[S]))
+
 def flatten():
-    for o in trade.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[S])):
+    """Cancel this symbol's stop/target, WAIT until Alpaca confirms, then sell what's left."""
+    for o in open_orders():
         trade.cancel_order_by_id(o.id)
-    time.sleep(2)
-    if position_qty() != 0:
-        trade.close_position(S)
+    for _ in range(20):                       # cancelling takes a moment at Alpaca
+        if not open_orders(): break
+        time.sleep(2)
+    for attempt in range(1, 11):
+        if position_qty() == 0:
+            return True
+        try:
+            trade.close_position(S)
+        except APIError as e:
+            if e.status_code == 403 and "insufficient qty" in str(e).lower():
+                say(f"   Shares still locked by the old stop/target - waiting... ({attempt}/10)")
+                for o in open_orders():          # cancel anything that's still hanging on
+                    trade.cancel_order_by_id(o.id)
+                time.sleep(3)
+                continue
+            raise
+        for _ in range(10):                   # wait for the sale to fill
+            time.sleep(2)
+            if position_qty() == 0:
+                return True
+    say(f"⚠️  I could NOT close the {S} position. Please close it yourself in the Alpaca dashboard!")
+    return False
 
 def log(**row):
     fields = ["date", "symbol", "mode", "result", "side", "qty", "entry", "stop", "target", "exit"]
@@ -204,9 +227,17 @@ def log(**row):
 # ---------- 0) Is the market open today? ----------
 clock = trade.get_clock()
 if not clock.is_open and clock.next_open.astimezone(NY).date() != now().date():
-    say(f"😴 The US market is closed today (weekend/holiday). "
+    why = ("has already closed for today" if now().weekday() < 5 and now().time() >= dt.time(16, 0)
+           else "is closed today (weekend/holiday)")
+    say(f"😴 The US market {why}. "
         f"It next opens {clock.next_open.astimezone(UK):%A %d %b at %H:%M} UK time. Bye!")
     sys.exit(0)
+# Today's real closing time (handles early-close days like Christmas Eve)
+CLOSE = clock.next_close.astimezone(NY)
+AUTO_CLOSE = CLOSE - dt.timedelta(minutes=5)
+LAST_ENTRY = CLOSE - dt.timedelta(minutes=30)
+if CLOSE.time() < dt.time(16, 0):
+    say(f"📅 Heads-up: the market closes EARLY today at {CLOSE:%H:%M} NY ({CLOSE.astimezone(UK):%H:%M} UK).")
 money = "REAL money ⚠️" if a.live else "PRACTICE money (fake, no risk)"
 say(f"👋 Hi! Bot started using {money}. Account balance: ${float(trade.get_account().cash):,.2f}")
 say(f"📈 Today I'm watching {S} (it follows the {'Nasdaq-100' if S.startswith('QQQ') else 'US market'}).")
@@ -276,7 +307,7 @@ if not RESUME:
     # ---------- 2) Wait for a 5-min close outside the box ----------
     side = entry_ref = None
     seen = set()
-    while now().time() < dt.time(15, 30) and side is None:
+    while now() < LAST_ENTRY and side is None:
         df = bars_today()
         closed = df[(df.index.time >= dt.time(9, 45)) & (df.index + dt.timedelta(minutes=5) <= now())]
         for t, bar in closed.iterrows():
@@ -309,7 +340,7 @@ if not RESUME:
         if side is None:
             nxt = now().replace(second=0, microsecond=0)
             nxt += dt.timedelta(minutes=5 - nxt.minute % 5)
-            nap(30, "Next 5-min check", nxt, (f"Last entry {ny_at(15, 30).astimezone(UK):%H:%M} UK", ny_at(15, 30)))
+            nap(30, "Next 5-min check", nxt, (f"Last entry {LAST_ENTRY.astimezone(UK):%H:%M} UK", LAST_ENTRY))
 
     if side is None:
         log(date=now().date(), symbol=S, mode="live" if a.live else "paper", result="no signal")
@@ -358,7 +389,7 @@ result, exit_px = "eod", None
 sign = 1 if side == "buy" else -1
 next_update = time.time()
 while True:
-    nap(10, "Trade running - auto-close", ny_at(15, 55), (f"Market closes {ny_at(16, 0).astimezone(UK):%H:%M} UK", ny_at(16, 0)))
+    nap(10, "Trade running - auto-close", AUTO_CLOSE, (f"Market closes {CLOSE.astimezone(UK):%H:%M} UK", CLOSE))
     if time.time() >= next_update:
         px = last_price()
         pnl = sign * (px - entry_ref) * qty
@@ -373,7 +404,7 @@ while True:
         exit_px = px; break
     if mode == "fractional" and last_price() >= tgt:
         flatten(); result, exit_px = "target", last_price(); break
-    if now().time() >= dt.time(15, 55):
+    if now() >= AUTO_CLOSE:
         exit_px = last_price(); flatten(); break
 
 log(date=now().date(), symbol=S, mode="live" if a.live else "paper", result=result, side=side,
